@@ -1,0 +1,99 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+require __DIR__ . '/../src/autoload.php';
+
+use BlackCat\Recovery\Config\RecoveryConfig;
+use BlackCat\Recovery\Executor\RecoveryExecutor;
+use BlackCat\Recovery\Telemetry\RecoveryMetrics;
+
+$configPath = $argv[1] ?? getenv('BLACKCAT_RECOVERY_CONFIG') ?? __DIR__ . '/../config/example.recovery.php';
+$command = $argv[2] ?? 'plan:list';
+$args = array_slice($argv, 3);
+
+$config = RecoveryConfig::fromFile($configPath);
+$executor = new RecoveryExecutor();
+$metrics = new RecoveryMetrics();
+
+try {
+    match ($command) {
+        'plan:list' => cmd_plan_list($config),
+        'plan:show' => cmd_plan_show($config, $args[0] ?? null),
+        'plan:run' => cmd_plan_run($config, $executor, $metrics, $args[0] ?? null),
+        'metrics' => cmd_metrics($metrics),
+        default => usage("Unknown command {$command}"),
+    };
+} catch (Throwable $e) {
+    fwrite(STDERR, "[recovery] {$e->getMessage()}\n");
+    exit(1);
+}
+
+function usage(string $message = ''): never
+{
+    if ($message !== '') {
+        fwrite(STDERR, $message . PHP_EOL);
+    }
+
+    fwrite(STDERR, <<<TXT
+Usage: recovery <config> <command>
+Commands:
+  plan:list
+  plan:show <id>
+  plan:run <id>
+  metrics
+TXT);
+    exit(1);
+}
+
+function cmd_plan_list(RecoveryConfig $config): void
+{
+    foreach ($config->plans() as $plan) {
+        printf("- %s\t%s\tRTO:%s RPO:%s\n", $plan->id(), $plan->name(), $plan->rto(), $plan->rpo());
+    }
+}
+
+function cmd_plan_show(RecoveryConfig $config, ?string $id): void
+{
+    if ($id === null) {
+        usage('plan:show <id>');
+    }
+
+    $plan = findPlan($config, $id);
+    echo json_encode([
+        'id' => $plan->id(),
+        'name' => $plan->name(),
+        'steps' => $plan->steps(),
+        'dependencies' => $plan->dependencies(),
+        'rto' => $plan->rto(),
+        'rpo' => $plan->rpo(),
+    ], JSON_PRETTY_PRINT) . PHP_EOL;
+}
+
+function cmd_plan_run(RecoveryConfig $config, RecoveryExecutor $executor, RecoveryMetrics $metrics, ?string $id): void
+{
+    if ($id === null) {
+        usage('plan:run <id>');
+    }
+
+    $plan = findPlan($config, $id);
+    $result = $executor->execute($plan);
+    $metrics->increment('recovery_runs_total');
+    echo json_encode($result, JSON_PRETTY_PRINT) . PHP_EOL;
+}
+
+function cmd_metrics(RecoveryMetrics $metrics): void
+{
+    echo json_encode($metrics->export(), JSON_PRETTY_PRINT) . PHP_EOL;
+}
+
+function findPlan(RecoveryConfig $config, string $id): \BlackCat\Recovery\Plan\RecoveryPlan
+{
+    foreach ($config->plans() as $plan) {
+        if ($plan->id() === $id) {
+            return $plan;
+        }
+    }
+    throw new InvalidArgumentException("Plan {$id} not found");
+}
